@@ -184,8 +184,13 @@ def oneri_sekmesi():
     df = oneriler.siralama(il=il, urun=urun, A_m2=alan * 1000, H_kuyu=kuyu, hibe=hibe,
                            indirim_puan=ind, vade_yil=vade, mevcut_enerji=enerji)
     st.subheader("Size uygun seçenekler")
+    st.write("Sıralama Yeşil Pasaport skoruna göre (CO₂ %35, su %25, 10 yıllık maliyet %40); "
+             "en ucuz seçenek her zaman ilk sırada olmayabilir. Aylık toplamlar karşılaştırma içindir.")
     sig = kuyu < df.attrs["basabas_kuyu_m"]
     degerler = _kart_degerleri(df, enerji, ind, vade)
+    bugun_aylik = df[df.kod == ("A" if enerji == "mazot" else "B")].iloc[0].yillik_isletme_TL / 12
+    st.write(f"Bugünkü pompanızla aylık enerji ve bakım gideriniz ~{tl(bugun_aylik)}. "
+             "Kartlardaki aylık toplam, yeni yatırımın taksiti dahil bununla karşılaştırılabilir.")
     kolonlar = st.columns(3)
     for i in range(3):
         with kolonlar[i]:
@@ -345,8 +350,9 @@ def banka_sayfasi():
              "ok" if u["cks"]["alan_da"] == u["proforma"]["alan_da"] else "uyari"),
             ("Ekipman teklifle aynı mı?",
              "Proforma kalemleri (satıcıdan) ↔ teknik föy (satıcıdan, proformanın eki)", "bekle"),
-            ("Fatura bankaya mı kesilecek?",
-             "Murabahada malı önce banka satın alır; satıcıyla yazışmadan teyit edilir", "bekle"),
+            ("Fatura ve irsaliye sureti dosyada mı, bedel satıcıya bankadan mı ödenecek?",
+             "Müşteri vekil olarak aldığında belgeler müşteri adına düzenlenebilir; suretleri bankaya teslim "
+             "etmek müşterinin yükümlülüğü (TKBB örnek murabaha sözleşmesi)", "bekle"),
             ("Bugünkü tüketim arazi ile uyumlu mu?",
              "Son 12 ayın elektrik faturası / mazot fişleri (şubede) ↔ hesaplanan su ve enerji ihtiyacı",
              ("uyari" if any("Faturadaki" in x for x in b["uyarilar"]) else "ok") if tuketim_var else "bekle"),
@@ -368,8 +374,12 @@ def banka_sayfasi():
         vade = ss.get("ayar_vade", 3)
         oran = BAZ_KAR_PAYI - (ss.get("ayar_ind", 5.0) if yesil else 0)
         satis = finanse * (1 + oran / 100 * vade)
-        st.markdown(f"**Ödeme planı** (Kampanya ayarlarından): {vade} yıl vade, yıllık %{oran:g} kâr payı"
-                    + (" (yeşil indirim dahil)" if yesil else ""))
+        st.markdown(f"**Ödeme planı** (Kampanya ayarlarından; oranlar örnek/varsayım): {vade} yıl vade, "
+                    f"yıllık %{oran:g} kâr payı" + (" (yeşil indirim dahil)" if yesil else ""))
+        if o and o["hibe"] > 0:
+            kopru = o["hibe"] * oran / 100 * KOPRU_AY / 12
+            st.write(f"Dilim 1 – köprü: hibe tutarı {tl(o['hibe'])}, ~{KOPRU_AY} ay; hibe ödenince tek seferde "
+                     f"kapanır (kâr payı ~{tl(kopru)}). Dilim 2 – ana finansman:")
         st.write(f"Finanse edilen tutar {tl(finanse)} → murabaha satış bedeli **{tl(satis)}**, "
                  f"aylık taksit **{tl(satis / (vade * 12))}**. Bu bedel satışta sabitlenir.")
         hepsi = all(onaylar)
@@ -384,7 +394,8 @@ def banka_sayfasi():
 
     with t3:
         q = b["sonuc"]
-        st.write("6–12 ay sonra sayaç ve fatura verisi girilir. Beklenen değer o yılın iklimine göre düzeltilir.")
+        st.write("6–12 ay sonra ölçüm girilir: kuyu su sayacı ve güneş pompası kontrol cihazının kaydı "
+                 "(elle okuma da olabilir). Beklenen değer o yılın iklimine göre düzeltilir.")
         c1, c2, c3 = st.columns(3)
         su = c1.number_input("Ölçülen su (m³/da, yıllık)", 0.0, 2000.0, float(round(q.loc["damla_m3_da", "P50"])))
         kwh = c2.number_input("Ölçülen şebeke elektriği (kWh/da)", 0.0, 1000.0, 0.0)
@@ -413,7 +424,8 @@ def banka_sayfasi():
 # ---------------- tek sayfa demo akışı (v2, üretici dostu) ----------------
 import traceback as _tb
 
-BAZ_KAR_PAYI = 30.0  # örnek yıllık kâr payı (%), banka belirler
+BAZ_KAR_PAYI = 30.0
+KOPRU_AY = 6  # varsayım: hibe ödemesi kurulumdan ~6 ay sonra  # örnek yıllık kâr payı (%), banka belirler
 
 
 def _baslik(no, ad, kim):
@@ -428,7 +440,9 @@ def _kart_degerleri(df, mevcut_enerji, ind, vade):
         finanse = max(r.yatirim_TL - r.hibe_TL, 0)
         oran = BAZ_KAR_PAYI - (ind if r.yesil else 0)
         taksit = finanse * (1 + oran / 100 * vade) / (vade * 12)
+        kopru = r.hibe_TL * oran / 100 * KOPRU_AY / 12      # hibe gelene kadar köprünün kâr payı
         out.append(dict(r=r, tasarruf=ref.yillik_isletme_TL - r.yillik_isletme_TL, taksit=taksit,
+                        kopru=kopru, aylik_toplam=taksit + r.yillik_isletme_TL / 12,
                         su=ref.su_m3 - r.su_m3, co2=ref.co2_kg - r.co2_kg))
     return out
 
@@ -460,6 +474,7 @@ def _kart(v, sira, mevcut_enerji, sig_kuyu, il, urun, alan, kuyu, enerji, onek="
         t = v["tasarruf"]
         st.markdown(f"💰 **Yılda ~{tl(t)} tasarruf**" if t >= 0 else f"💰 Yılda ~{tl(-t)} ek gider")
         st.markdown(f"🏦 Aylık taksit **~{tl(v['taksit'])}**")
+        st.markdown(f"🧾 Aylık toplam (taksit + enerji ve bakım) **~{tl(v['aylik_toplam'])}**")
         su, co2 = v["su"], v["co2"]
         parca = []
         if su > 1:
@@ -468,6 +483,11 @@ def _kart(v, sira, mevcut_enerji, sig_kuyu, il, urun, alan, kuyu, enerji, onek="
             parca.append(f"{co2:,.0f} kg CO₂".replace(",", "."))
         st.markdown("🌱 " + ("Yılda " + ", ".join(parca) + " daha az" if parca else "Çevresel kazanç yok"))
         st.markdown(_gerekce(r, mevcut_enerji, sig_kuyu))
+        if r.hibe_TL > 0:
+            st.markdown(f"🎁 Hibe varsayımı: Tarım ve Orman Bakanlığı tasarruflu sulama hibesi, "
+                        f"{'güneşli sulama sistemi için %60' if r.kod == 'E' else 'damla sistemi için %50'} ({tl(r.hibe_TL)}). Hibe kurulumdan sonra ödenir; "
+                        f"o zamana kadar banka köprü finansman sağlar (~{tl(v['kopru'])} kâr payı). "
+                        f"2026 başvuru dönemi kapandı, sonraki dönem beklenir.")
         if st.button("Bu seçenekle başvur", key=f"{onek}_basvur_{sira}", type="primary" if sira == 0 else "secondary"):
             q = hesap.belirsizlik(A_m2=alan * 1000, H_kuyu=kuyu, il=il, urun=urun)
             uretici = dict(ad="Örnek üretici (hayali)", il=il, ilce=il,
