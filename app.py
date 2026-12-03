@@ -79,6 +79,7 @@ def pasaport_karti(b):
                        f"{b['uretici']['cks']['alan_da']:.0f} da {b['urun']} · "
                        f"Durum: **{b['durum']}**")
             st.write("**Varlık:** " + " + ".join(k for k, _ in b["uretici"]["proforma"]["kalemler"]))
+            st.write(f"**Derece:** {derece(secenek_kodu(b))[0]} · **Kanıt:** {KANIT[b.get('kanit', 'K1')]}")
         with c2:
             st.image(qr_png(f"YESILKOPRU|{b['id']}|{b['tarih']}"), width=120)
         m1, m2, m3 = st.columns(3)
@@ -314,6 +315,107 @@ def belge_listesi():
     else:
         st.success("Tüm belgeleriniz hazır. Başvurunuz bankaya iletilmeye hazır.")
 
+
+# ---------------- derece, kanıt seviyesi, portföy ----------------
+import random as _random
+
+DERECE = {
+    "E": ("🥇 1. derece", "Fosil yakıt/şebeke ihtiyacını kaldırır ve su tasarrufu sağlar."),
+    "D": ("🥈 2. derece (geçiş)", "Su tasarrufu sağlar; enerji hâlâ şebekeden."),
+}
+DERECE_YOK = ("Yeşil sayılmaz", "Su ve fosil yakıt tarafında belirgin iyileşme yok.")
+KANIT = {
+    "K1": "K1 · Beyan (üreticinin yazdığı bilgiler)",
+    "K2": "K2 · Belgeler tutarlı (bankacı kontrol etti)",
+    "K3": "K3 · Ölçüldü (sayaç elle okundu, beklenen aralıkta)",
+    "K4": "K4 · Cihazla ölçüldü (sayaç / pompa kontrol cihazı kaydı)",
+}
+
+
+def secenek_kodu(b):
+    o = b.get("oneri") or {}
+    if o.get("kod"):
+        return o["kod"]
+    return next((s["kod"] for s in oneriler.SECENEKLER if s["ad"] == o.get("secenek")), "")
+
+
+def derece(kod):
+    return DERECE.get(kod, DERECE_YOK)
+
+
+def _etki(il, urun, alan, kuyu, enerji, kod, hibe, ind, vade):
+    df = oneriler.siralama(il=il, urun=urun, A_m2=alan * 1000, H_kuyu=kuyu, hibe=hibe,
+                           indirim_puan=ind, vade_yil=vade, mevcut_enerji=enerji)
+    ref = df[df.kod == ("A" if enerji == "mazot" else "B")].iloc[0]
+    r = df[df.kod == kod].iloc[0]
+    return dict(finanse=max(r.yatirim_TL - r.hibe_TL, 0) + r.hibe_TL,   # köprü dahil toplam finansman
+                su_m3=max(ref.su_m3 - r.su_m3, 0), mazot_L=max(ref.mazot_L - r.mazot_L, 0),
+                co2_t=max(ref.co2_kg - r.co2_kg, 0) / 1000)
+
+
+@st.cache_data(show_spinner=False)
+def sentetik_portfoy(hibe, ind, vade, n=24):
+    rnd = _random.Random(31)
+    satirlar = []
+    for i in range(n):
+        il = rnd.choice(list(hesap.ILLER))
+        urun = rnd.choice(hesap.IL_URUN[il])
+        alan = rnd.choice([3, 5, 8, 10, 15, 20, 30])
+        kuyu = rnd.choice([20, 30, 45, 60, 80])
+        enerji = "mazot" if rnd.random() < 0.4 else "sebeke"
+        kod = rnd.choices(["E", "D", "C"], [0.55, 0.35, 0.10])[0]
+        kanit = rnd.choices(["K2", "K3", "K4", "sapma"], [0.45, 0.30, 0.18, 0.07])[0]
+        e = _etki(il, urun, alan, kuyu, enerji, kod, hibe, ind, vade)
+        satirlar.append(dict(ID=f"SENT-{i + 1:03d}", İl=il, Ürün=urun, Alan_da=alan, Seçenek=kod,
+                             Derece=derece(kod)[0], Kanıt=kanit, **e))
+    return pd.DataFrame(satirlar)
+
+
+def portfoy_bolumu():
+    hibe, ind, vade = ss.get("ayar_hibe", True), ss.get("ayar_ind", 5.0), ss.get("ayar_vade", 3)
+    df = sentetik_portfoy(hibe, ind, vade)
+    gercek = []
+    for b in ss.basvurular.values():
+        if not b["durum"].startswith(("Finanse", "Doğrulandı", "Sapma")):
+            continue
+        kod = secenek_kodu(b)
+        e = _etki(b["il"], b["urun"], b["uretici"]["cks"]["alan_da"], b["kuyu"],
+                  "mazot" if b["enerji"] == "Mazot" else "sebeke", kod, hibe, ind, vade)
+        k = "sapma" if b["durum"].startswith("Sapma") else b.get("kanit", "K2")
+        gercek.append(dict(ID=b["id"], İl=b["il"], Ürün=b["urun"], Alan_da=b["uretici"]["cks"]["alan_da"],
+                           Seçenek=kod, Derece=derece(kod)[0], Kanıt=k, **e))
+    if gercek:
+        df = pd.concat([pd.DataFrame(gercek), df], ignore_index=True)
+    yesil = df[df.Derece != DERECE_YOK[0]]
+    dogru = yesil[yesil.Kanıt.isin(["K3", "K4"])]
+    st.write(f"Bu demoda {len(df) - len(gercek)} sentetik (hayali) başvuru"
+             + (f" ve sizin finanse ettiğiniz {len(gercek)} başvuru" if gercek else "") + " gösteriliyor.")
+    c = st.columns(4)
+    c[0].metric("Yeşil portföy", f"{len(yesil)} yatırım", f"{tl(yesil.finanse.sum())}", delta_color="off")
+    c[1].metric("Su tasarrufu", f"{yesil.su_m3.sum() / 1000:,.0f} bin m³/yıl".replace(",", "."))
+    c[2].metric("Mazot tasarrufu", f"{yesil.mazot_L.sum():,.0f} L/yıl".replace(",", "."))
+    c[3].metric("CO₂ azaltımı", f"{yesil.co2_t.sum():,.1f} t/yıl".replace(".", ","))
+    st.write(f"**Doğrulanmış etki (K3–K4, {len(dogru)} yatırım):** "
+             f"{dogru.su_m3.sum() / 1000:,.0f} bin m³ su, {dogru.co2_t.sum():,.1f} t CO₂ / yıl. "
+             "Raporda beklenen ve doğrulanmış etki ayrı gösterilir; sapmalı yatırımlar yeşil havuzdan çıkarılır.")
+    d1, d2 = st.columns(2)
+    d1.dataframe(yesil.groupby("Derece").agg(Yatırım=("ID", "count"), CO2_t=("co2_t", "sum")).round(1))
+    d2.dataframe(yesil.groupby("Kanıt").agg(Yatırım=("ID", "count"), CO2_t=("co2_t", "sum")).round(1))
+    rapor = (
+        "# Yeşil Portföy Etki Raporu (TASLAK – demo, sentetik veri)\n\n"
+        f"Tarih: {date.today().isoformat()}\n\n"
+        f"- Yeşil yatırım sayısı: {len(yesil)}; toplam finansman: {tl(yesil.finanse.sum())}\n"
+        f"- Beklenen yıllık etki: {yesil.su_m3.sum():,.0f} m³ su, {yesil.mazot_L.sum():,.0f} L mazot, "
+        f"{yesil.co2_t.sum():,.1f} t CO2e\n"
+        f"- Doğrulanmış yıllık etki (K3–K4, {len(dogru)} yatırım): {dogru.su_m3.sum():,.0f} m³ su, "
+        f"{dogru.co2_t.sum():,.1f} t CO2e\n"
+        f"- Sapma nedeniyle havuzdan çıkarılan: {int((yesil.Kanıt == 'sapma').sum())} yatırım\n\n"
+        "Yöntem: FAO-56 su ihtiyacı, pompa enerjisi, ETKB şebeke emisyon katsayısı (0,478 kg/kWh), "
+        "motorin 2,68 kg CO2/L. Kanıt seviyeleri: K1 beyan, K2 belgeler tutarlı, K3 elle ölçüm, K4 cihaz kaydı.\n\n"
+        "## Yatırımlar\n\n" + yesil.round(1).to_csv(index=False)
+    )
+    st.download_button("📄 Etki raporu taslağını indir", rapor, file_name="yesil_portfoy_etki_raporu.md")
+
 # ---------------- banka sayfası ----------------
 def banka_sayfasi():
     st.title("YeşilKöprü · Banka paneli")
@@ -327,12 +429,15 @@ def banka_sayfasi():
         k2.write("Örn. 5 puan: yıllık %30 yerine %25.")
         ss["ayar_vade"] = k3.select_slider("Vade (yıl)", [1, 2, 3, 4, 5], value=ss.get("ayar_vade", 3))
         k3.write("Vade uzadıkça aylık taksit düşer.")
+    with st.expander("📊 Portföy ve etki raporu", expanded=False):
+        portfoy_bolumu()
     if not ss.basvurular:
         st.info("Henüz başvuru yok. Üretici sayfasında bir seçenekle başvurun.")
         return
     tablo = pd.DataFrame([dict(ID=b["id"], Üretici=b["uretici"]["ad"], İl=b["il"], Ürün=b["urun"],
                                Tutar=tl(sum(t for _, t in b["uretici"]["proforma"]["kalemler"])),
-                               Uyarı=len(b["uyarilar"]), Durum=b["durum"]) for b in ss.basvurular.values()])
+                               Uyarı=len(b["uyarilar"]), Derece=derece(secenek_kodu(b))[0],
+                               Kanıt=b.get("kanit", "K1"), Durum=b["durum"]) for b in ss.basvurular.values()])
     st.dataframe(tablo, hide_index=True, width="stretch")
     bid = st.selectbox("Başvuru", list(ss.basvurular), index=len(ss.basvurular) - 1)
     b = ss.basvurular[bid]
@@ -387,6 +492,7 @@ def banka_sayfasi():
             st.write("Onay için dört satırın hepsi kontrol edilmeli.")
         if st.button("Finansmanı onayla", type="primary", disabled=b["durum"] != "Ön değerlendirme" or not hepsi):
             b["durum"] = "Finanse edildi – yeşil portföy" if yesil else "Finanse edildi"
+            b["kanit"] = "K2"
             st.rerun()
 
     with t2:
@@ -403,13 +509,17 @@ def banka_sayfasi():
                           help="Sıcak/kurak yılda bitki daha çok su ister; beklenen değer bu oranla ölçeklenir.")
         f = iklim / 100
         alt, ust = q.loc["damla_m3_da", "P10"] * f, q.loc["damla_m3_da", "P90"] * f
+        kaynak = st.radio("Ölçüm kaynağı", ["Elle okuma (sayaç)", "Cihaz kaydı (sayaç / pompa kontrol cihazı)"],
+                          horizontal=True)
         if st.button("Değerlendir"):
             if su <= ust and (not b["ges"] or b["enerji"] != "Şebeke" or kwh <= 20):
                 b["kontrol"] = ("ok", f"Doğrulandı: {su:.0f} m³/da, beklenen {alt:.0f}–{ust:.0f} m³/da içinde.")
                 b["durum"] = "Doğrulandı ✓"
+                b["kanit"] = "K4" if kaynak.startswith("Cihaz") else "K3"
             else:
                 b["kontrol"] = ("sapma", f"Sapma: {su:.0f} m³/da, beklenen üst sınır {ust:.0f} m³/da.")
                 b["durum"] = "Sapma – inceleme"
+            st.rerun()
         if b["kontrol"]:
             tur, msg = b["kontrol"]
             if tur == "ok":
@@ -471,6 +581,7 @@ def _kart(v, sira, mevcut_enerji, sig_kuyu, il, urun, alan, kuyu, enerji, onek="
     with st.container(border=True):
         st.markdown(f"**{madalya}**")
         st.markdown(f"#### {r.secenek}")
+        st.markdown(f"**{derece(r.kod)[0]}** · {derece(r.kod)[1]}")
         t = v["tasarruf"]
         st.markdown(f"💰 **Yılda ~{tl(t)} tasarruf**" if t >= 0 else f"💰 Yılda ~{tl(-t)} ek gider")
         st.markdown(f"🏦 Aylık taksit **~{tl(v['taksit'])}**")
@@ -502,7 +613,7 @@ def _kart(v, sira, mevcut_enerji, sig_kuyu, il, urun, alan, kuyu, enerji, onek="
                                       enerji="Mazot" if enerji == "mazot" else "Şebeke", ges=r.kod == "E",
                                       kuyu=kuyu, il=il, urun=urun, durum="Ön değerlendirme",
                                       tarih=date.today().isoformat(), kontrol=None,
-                                      oneri=dict(secenek=r.secenek, skor=int(r.skor), sira=int(r.sira),
+                                      kanit="K1", oneri=dict(kod=r.kod, secenek=r.secenek, skor=int(r.skor), sira=int(r.sira),
                                                  yesil=bool(r.yesil), hibe=float(r.hibe_TL),
                                                  yatirim=float(r.yatirim_TL)))
             ss[hedef] = bid
